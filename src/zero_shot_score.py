@@ -83,7 +83,9 @@ def parse_args():
 
 
 class SequenceDataset(Dataset):
-    def __init__(self, sequences, tokenizer, tokenIdx, stepSize=1, useMasking=True):
+    def __init__(self, sequences, tokenizer, tokenIdx, stepSize=1, useMasking=True,
+                 window_token_indices=None):
+        self.window_token_indices = window_token_indices
         self.sequences = sequences
         self.tokenizer = tokenizer
         self.tokenIdx = tokenIdx
@@ -104,11 +106,14 @@ class SequenceDataset(Dataset):
         input_ids = encoding['input_ids']
 
         if self.useMasking:
-            # Mask the center position(s) based on stepSize
-            start_offset = -(self.stepSize // 2) + (1 if self.stepSize % 2 == 0 else 0)
-            for i in range(self.stepSize):
-                mask_pos = self.tokenIdx + start_offset + i
-                # Ensure the mask position is within the sequence bounds
+            if self.window_token_indices is not None:
+                # BED: mask only the valid positions that will be scored.
+                mask_positions = self.window_token_indices[idx]
+            else:
+                start_offset = -(self.stepSize // 2) + (1 if self.stepSize % 2 == 0 else 0)
+                mask_positions = range(self.tokenIdx + start_offset,
+                                       self.tokenIdx + start_offset + self.stepSize)
+            for mask_pos in mask_positions:
                 if 0 <= mask_pos < input_ids.shape[1]:
                     input_ids[0, mask_pos] = self.tokenizer.mask_token_id
 
@@ -160,13 +165,15 @@ def load_model_and_tokenizer(model_dir, device):
     return model, tokenizer
 
 
-def create_dataloader(sequences, tokenizer, batch_size, tokenIdx, stepSize=1, useMasking=True):
+def create_dataloader(sequences, tokenizer, batch_size, tokenIdx, stepSize=1, useMasking=True,
+                      window_token_indices=None):
     logging.info(f"Creating DataLoader with batch size {batch_size}")
-    dataset = SequenceDataset(sequences, tokenizer, tokenIdx, stepSize=stepSize, useMasking=useMasking)
+    dataset = SequenceDataset(sequences, tokenizer, tokenIdx, stepSize=stepSize,
+                              useMasking=useMasking, window_token_indices=window_token_indices)
     return DataLoader(dataset, batch_size=batch_size, shuffle=False)
 
 
-def extract_logits(model, dataloader, device, tokenIdx, tokenizer, stepSize=1, window_sizes=None):
+def extract_logits(model, dataloader, device, tokenIdx, tokenizer, stepSize=1, window_token_indices=None):
     logging.info("Extracting logits")
     nucleotides = list('acgt')
     results = []
@@ -183,13 +190,10 @@ def extract_logits(model, dataloader, device, tokenIdx, tokenizer, stepSize=1, w
         all_logits = outputs.logits
 
         # This logic is for the windowed genome-wide LLR scoring (BED workflow)
-        if stepSize > 1 and window_sizes is not None:
-            start_offset = -(stepSize // 2) + (1 if stepSize % 2 == 0 else 0)
+        if stepSize > 1 and window_token_indices is not None:
             for b in range(batch_size):
-                actual_window_size = window_sizes[window_idx]
                 window_probs = []
-                for i in range(actual_window_size):
-                    pos = tokenIdx + start_offset + i
+                for pos in window_token_indices[window_idx]:
                     logits_pos = all_logits[b, pos, [tokenizer.get_vocab()[nc] for nc in nucleotides]]
                     probs = torch.nn.functional.softmax(logits_pos.cpu(), dim=0).numpy()
                     window_probs.append(probs)
@@ -201,7 +205,7 @@ def extract_logits(model, dataloader, device, tokenIdx, tokenizer, stepSize=1, w
             probs = torch.nn.functional.softmax(logits.cpu(), dim=1).numpy()
             results.append(probs)
 
-    if stepSize > 1 and window_sizes is not None:
+    if stepSize > 1 and window_token_indices is not None:
         return np.array(results)
     else:
         return np.concatenate(results, axis=0)
@@ -235,10 +239,14 @@ def extract_sequences_from_bed(args, bed_df, fasta_dict, markov_k=None):
 
     sequences = []
     position_info = []  # Store chr, pos, ref_allele for each position
-    window_sizes = []  # Track actual number of valid positions per window
+    window_token_indices = []  # Exact token indices of valid positions in each window
     markov_ctx = []  # (left, right) context per position, only if markov_k is set
 
     addIdx = args.contextSize - args.tokenIdx
+    # Reuse one immutable index tuple for regular windows, rather than
+    # allocating a list of Python integers for every scored genomic block.
+    first_token = args.tokenIdx - (args.stepSize - 1) // 2
+    full_window_indices = tuple(range(first_token, first_token + args.stepSize))
 
     logging.info(f"Using step_size={args.stepSize}, masking={args.useMasking}")
 
@@ -251,6 +259,8 @@ def extract_sequences_from_bed(args, bed_df, fasta_dict, markov_k=None):
             logging.warning(f"Chromosome {chrom} not found in FASTA file, skipping region")
             continue
 
+        chrom_seq = fasta_dict[chrom].seq
+        chrom_length = len(chrom_seq)
         for window_start in range(start, end, args.stepSize):
             window_end = min(window_start + args.stepSize, end)
             num_positions = window_end - window_start
@@ -266,7 +276,7 @@ def extract_sequences_from_bed(args, bed_df, fasta_dict, markov_k=None):
                 window_positions = []
 
                 for pos in range(window_start, window_end):
-                    ref_allele = str(fasta_dict[chrom].seq[pos]).upper()
+                    ref_allele = str(chrom_seq[pos]).upper()
                     if ref_allele not in ['A', 'C', 'G', 'T']:
                         continue
                     window_refs.append(ref_allele)
@@ -278,18 +288,28 @@ def extract_sequences_from_bed(args, bed_df, fasta_dict, markov_k=None):
                 seq_start = center_pos_int - args.tokenIdx
                 seq_end = center_pos_int + addIdx
 
-                if seq_start < 0:
-                    seq = str(fasta_dict[chrom].seq[0:seq_end]).upper().rjust(args.contextSize, "N")
+                # The common interior case needs no padding.
+                if seq_start >= 0 and seq_end <= chrom_length:
+                    seq = str(chrom_seq[seq_start:seq_end]).upper()
                 else:
-                    seq = str(fasta_dict[chrom].seq[seq_start:seq_end]).upper().ljust(args.contextSize, "N")
+                    # Pad each edge independently, including short contigs.
+                    seq = ("N" * max(0, -seq_start)
+                           + str(chrom_seq[max(0, seq_start):seq_end]).upper()
+                           + "N" * max(0, seq_end - chrom_length))
 
+                if num_positions == args.stepSize and len(window_positions) == args.stepSize:
+                    indices = full_window_indices
+                else:
+                    indices = tuple(pos - seq_start for pos in window_positions)
+                if indices[0] < 0 or indices[-1] >= len(seq):
+                    raise ValueError("Target position is outside the model context window")
                 sequences.append(seq)
-                window_sizes.append(len(window_refs))
+                window_token_indices.append(indices)
 
-                for pos, ref in zip(window_positions, window_refs):
+                for pos, ref, idx in zip(window_positions, window_refs, indices):
                     position_info.append({'chr': chrom, 'pos': pos, 'ref': ref})
                     if markov_k is not None:
-                        markov_ctx.append(markov_contexts(seq, args.tokenIdx + (pos - center_pos_int), markov_k))
+                        markov_ctx.append(markov_contexts(seq, idx, markov_k))
 
             except Exception as e:
                 logging.warning(f"Error processing window {chrom}:{window_start}-{window_end}, skipping. Error: {e}")
@@ -297,8 +317,8 @@ def extract_sequences_from_bed(args, bed_df, fasta_dict, markov_k=None):
 
     logging.info(f"Extracted {len(sequences)} windows covering {len(position_info)} positions")
     if markov_k is not None:
-        return sequences, position_info, window_sizes, markov_ctx
-    return sequences, position_info, window_sizes
+        return sequences, position_info, window_token_indices, markov_ctx
+    return sequences, position_info, window_token_indices
 
 
 def _aggregate(llrs, aggregation):
@@ -589,10 +609,10 @@ def main():
 
         # Extract sequences for all positions in BED regions
         if markov is not None:
-            sequences, position_info, window_sizes, markov_ctx = extract_sequences_from_bed(
+            sequences, position_info, window_token_indices, markov_ctx = extract_sequences_from_bed(
                 args, bed_df, fasta_dict, markov_k=markov.k)
         else:
-            sequences, position_info, window_sizes = extract_sequences_from_bed(args, bed_df, fasta_dict)
+            sequences, position_info, window_token_indices = extract_sequences_from_bed(args, bed_df, fasta_dict)
 
         if not sequences:
             logging.error("No valid sequences extracted. Check BED file and FASTA file.")
@@ -603,11 +623,12 @@ def main():
 
         # Create dataloader with BED-specific settings
         loader = create_dataloader(sequences, tokenizer, args.batchSize, args.tokenIdx,
-                                   args.stepSize, args.useMasking)
+                                   args.stepSize, args.useMasking,
+                                   window_token_indices=window_token_indices)
 
         # Extract logits/probabilities
         probs = extract_logits(model, loader, args.device, args.tokenIdx, tokenizer, 
-                               args.stepSize, window_sizes)
+                               args.stepSize, window_token_indices)
 
         markov_logp = None
         if markov is not None:
